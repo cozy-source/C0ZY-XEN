@@ -43,6 +43,33 @@ management, and rendering accuracy.
 - Structured diagnostic exports.
 - Runtime executable integrity verification.
 
+
+## Launcher Interface
+
+A lightweight Windows desktop interface for hardware detection,
+runtime configuration, and performance diagnostics.
+
+### Overview
+
+![Overview](docs/images/launcher/launcher-overview.png)
+
+### Settings
+
+![Settings](docs/images/launcher/launcher-settings.png)
+
+### Hardware Profiles
+
+![Hardware Profiles](docs/images/launcher/launcher-hardware-profiles.png)
+
+### Diagnostics
+
+![Diagnostics](docs/images/launcher/launcher-diagnostics.png)
+
+Displayed statistics illustrate an internal development
+session, not guaranteed performance.
+
+---
+
 ## Hardware Targets
 
 | Graphics Card | VRAM | Status |
@@ -142,3 +169,4 @@ remain applicable.
 Built with a focus on Radeon.
 
 </div>
+
