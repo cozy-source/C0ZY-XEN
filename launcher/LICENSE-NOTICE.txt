@@ -1,0 +1,7 @@
+﻿SPDX-License-Identifier: GPL-3.0-or-later
+
+The eligible original launcher source is distributed
+under GNU GPL version 3 or any later version.
+See the repository root LICENSE file.
+
+Third-party materials retain their respective terms.

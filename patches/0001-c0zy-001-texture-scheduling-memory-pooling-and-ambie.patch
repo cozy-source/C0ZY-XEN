@@ -1,0 +1,725 @@
+From 1c5623f196c7f8623db2533a582b024bae02571b Mon Sep 17 00:00:00 2001
+From: c0zy <c0zy@example.invalid>
+Date: Mon, 30 Nov 2026 11:37:07 -0800
+Subject: [PATCH] c0zy 001: texture scheduling, memory pooling and ambient
+ lighting
+
+---
+ crates/victory-gpu/src/ambient.rs         |  87 ++++++------
+ crates/victory-gpu/src/descriptor/host.rs | 160 ++++++++++++++++++----
+ crates/victory-gpu/src/pool.rs            | 154 +++++++++++++--------
+ 3 files changed, 276 insertions(+), 125 deletions(-)
+
+diff --git a/crates/victory-gpu/src/ambient.rs b/crates/victory-gpu/src/ambient.rs
+index 6673a79..00c7ca8 100644
+--- a/crates/victory-gpu/src/ambient.rs
++++ b/crates/victory-gpu/src/ambient.rs
+@@ -34,6 +34,7 @@
+ //! sky's light indoors too, a brown veil at sunset. `VICTORY_AMBIENT_AIR`
+ //! bounds what the air scatters by a multiple of the light around.
+ 
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+ use std::sync::{Mutex, OnceLock};
+ 
+ use windows::Win32::Graphics::Direct3D12::*;
+@@ -183,39 +184,13 @@ fn settle() -> Option<Settle> {
+     })
+ }
+ 
+-/// The share of the way the slow mean goes at this frame's keeping
+-/// ([`Role::Radiance`]; the other passes do not read it).
+-fn follow(role: Role) -> f32 {
+-    match settle() {
+-        Some(settle) if role == Role::Radiance => 1.0 - (-frame_ms(role) / settle.ms).exp(),
+-        _ => 0.04,
+-    }
+-}
+-
+-/// Milliseconds since the last keeping ([`Role::Radiance`], once a frame);
+-/// the first, and after a pause of over a second, as a frame of 30. Other
+-/// roles: the last answer.
+-fn frame_ms(role: Role) -> f32 {
+-    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+-    static LAST: AtomicU64 = AtomicU64::new(0);
+-    static DT: AtomicU32 = AtomicU32::new(0x4204_0000); // 33.0
+-    if role != Role::Radiance {
+-        return f32::from_bits(DT.load(Relaxed));
+-    }
+-    // (Asked twice in a keeping: the words and the share.)
+-    static ASKED: AtomicU64 = AtomicU64::new(0);
+-    let now = crate::host::now_ms();
+-    if ASKED.swap(now, Relaxed) == now {
+-        return f32::from_bits(DT.load(Relaxed));
+-    }
+-    let last = LAST.swap(now, Relaxed);
+-    let dt = match now.saturating_sub(last) {
+-        0 => 1.0,
+-        dt if last == 0 || dt > 1000 => 33.0,
+-        dt => dt as f32,
+-    };
+-    DT.store(dt.to_bits(), Relaxed);
+-    dt
++/// Milliseconds since the previous radiance pass. Store tick + 1 so tick
++/// zero is a valid first sample. A late recording worker cannot rewind time.
++fn radiance_interval_ms(last: &AtomicU64, now: u64) -> f32 {
++    let tick = now.saturating_add(1);
++    let previous = last.fetch_max(tick, Relaxed);
++    let elapsed = tick.saturating_sub(previous);
++    if previous == 0 || elapsed > 1000 { 33.0 } else { elapsed as f32 }
+ }
+ 
+ /// Strength and radius of the creases' shade.
+@@ -257,6 +232,10 @@ RWStructuredBuffer<float4> points : register(u2);
+ RWByteAddressBuffer stats : register(u3);
+ static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+ 
++bool invalid_light(float3 c) {
++    return any(isnan(c)) || any(isinf(c));
++}
++
+ // The point seen at a texel, in metres from the eye (x right, y up, z away).
+ float3 seen(int2 p, float2 size) {
+     float d = depth.Load(int3(clamp(p, int2(0, 0), int2(size) - 1), 0));
+@@ -276,7 +255,7 @@ void keep(uint3 at : SV_DispatchThreadID) {
+     for (uint y = 0; y < 5; y++) for (uint x = 0; x < 5; x++) {
+         uint2 p = uint2((float2(at.xy) + (float2(x, y) + 0.5) / 5.0) * float2(w, h) / float2(CX, CY));
+         float3 c = max(radiance[p], 0.0);
+-        c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
++        c = invalid_light(c) ? 0.0 : c;
+         // Lamps and glints count, but not for everything.
+         sum += c / max(1.0, dot(c, LUMA) / 20.0);
+     }
+@@ -354,12 +333,13 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
+     uint w, h, d;
+     scattered.GetDimensions(w, h, d);
+     if (at.x >= w || at.y >= h || at.z >= d) return;
++    float3 c = scattered[at];
++    if (invalid_light(c)) { scattered[at] = 0.0; return; }
+     uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
+     uint at0 = (q.y * PX + q.x) * 3;
+     float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+     float far = float(at.z) / float(d);
+     float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
+-    float3 c = scattered[at];
+     float has = dot(c, LUMA);
+     if (has > cap) scattered[at] = c * (cap / has);
+ }
+@@ -374,6 +354,8 @@ RWTexture2D<float4> mirror : register(u0);
+ [numthreads(8, 8, 1)]
+ void cap_reflect(uint3 at : SV_DispatchThreadID) {
+     if (at.x >= width || at.y >= height) return;
++    float4 c = mirror[at.xy];
++    if (invalid_light(c.rgb)) { mirror[at.xy] = float4(0.0, 0.0, 0.0, c.a); return; }
+     float2 g = (float2(at.xy) + 0.5) / float2(width, height) * float2(PX, PY) - 0.5;
+     int2 g0 = int2(floor(g));
+     float2 f = g - float2(g0);
+@@ -386,9 +368,8 @@ void cap_reflect(uint3 at : SV_DispatchThreadID) {
+     }
+     all = lerp(all, cells[CELLS].rgb, 0.2) * level;
+     float cap = max(dot(all, LUMA) * most, 1e-6);
+-    float4 c = mirror[at.xy];
+     float has = dot(max(c.rgb, 0.0), LUMA);
+-    if (has > cap || any(isnan(c.rgb))) mirror[at.xy] = float4(any(isnan(c.rgb)) ? 0.0 : c.rgb * (cap / has), c.a);
++    if (has > cap) mirror[at.xy] = float4(c.rgb * (cap / has), c.a);
+ }
+ #endif
+ 
+@@ -639,7 +620,13 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
+     }
+     words[6] = views.size[0];
+     words[7] = views.size[1];
+-    words[8] = follow(role).to_bits();
++    let settle = settle();
++    if role == Role::Radiance {
++        static LAST: AtomicU64 = AtomicU64::new(0);
++        let dt = radiance_interval_ms(&LAST, crate::host::now_ms());
++        words[8] = settle.map_or(0.04, |s| -(-dt / s.ms).exp_m1()).to_bits();
++        words[14] = (dt / 1000.0).to_bits();
++    }
+     let most = if role == Role::Reflect {
+         reflect()
+     } else if crate::pipeline::builder_runs() {
+@@ -650,9 +637,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
+     words[9] = most.to_bits();
+     words[10] = air().to_bits();
+     words[11] = u32::from(crate::lightprobe::on());
+-    words[12] = settle().map_or(0.0, |s| s.jump).to_bits();
+-    words[13] = settle().map_or(0.0, |s| s.fresh).to_bits();
+-    words[14] = (frame_ms(role) / 1000.0).to_bits();
++    words[12] = settle.map_or(0.0, |s| s.jump).to_bits();
++    words[13] = settle.map_or(0.0, |s| s.fresh).to_bits();
+     let l = &list.list;
+     // SAFETY: an open list with the heap of the views set; the title's
+     // program has just used both views, so their textures are in the states
+@@ -697,6 +683,25 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn radiance_clock_handles_first_frame_equal_ticks_late_workers_and_pauses() {
++        let last = AtomicU64::new(0);
++        assert_eq!(radiance_interval_ms(&last, 0), 33.0);
++        assert_eq!(radiance_interval_ms(&last, 60), 60.0);
++        assert_eq!(radiance_interval_ms(&last, 60), 0.0);
++        assert_eq!(radiance_interval_ms(&last, 59), 0.0);
++        assert_eq!(radiance_interval_ms(&last, 105), 45.0);
++        assert_eq!(radiance_interval_ms(&last, 2000), 33.0);
++        assert_eq!(radiance_interval_ms(&last, 2055), 55.0);
++    }
++
++    #[test]
++    fn lighting_filters_compile_without_a_gpu_device() {
++        for (part, entry) in [("KEEP", s!("keep")), ("KEEP", s!("mean")), ("AIR", s!("clear_air")), ("REFLECT", s!("cap_reflect"))] {
++            crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1")).expect("ambient compute shader");
++        }
++    }
++
+     #[test]
+     fn settings() {
+         assert_eq!(parse(""), Set::Off);
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index d2bffd8..efe5f3a 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -1157,6 +1157,13 @@ struct Waiting {
+     away: u64,
+ }
+ 
++impl Waiting {
++    fn schedule(&self) -> (u64, usize) {
++        let category = if self.mapped > 0 { 2 } else { usize::from(self.looks > 0) };
++        (self.due, category)
++    }
++}
++
+ /// The last whole upload of a texture picked by index. A zero fingerprint
+ /// means the slot has no recheck scheduled.
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+@@ -1176,6 +1183,10 @@ pub(crate) struct TextureRecheck {
+ #[derive(Default)]
+ pub(crate) struct TextureQueue {
+     slots: std::collections::BTreeMap<u32, Waiting>,
++    /// One entry per queued slot. Most slots in a streaming scene can be sleeping.
++    by_deadline: std::collections::BTreeMap<u64, std::collections::BTreeSet<u32>>,
++    /// Fresh slots, slots waiting for title memory, and partially uploaded slots.
++    counts: [usize; 3],
+     writes: u64,
+     /// Slots held back because the card had no room for the host copy
+     /// they need ([`TextureQueue::hold`]), each with the write it was
+@@ -1223,18 +1234,50 @@ impl Queued {
+ type Due = [Vec<(u64, u32, u64)>; 2];
+ 
+ impl TextureQueue {
++    fn reschedule(&mut self, index: u32, old: Option<(u64, usize)>, new: Option<(u64, usize)>) {
++        if old == new {
++            return;
++        }
++        if old.map(|x| x.0) != new.map(|x| x.0) {
++            if let Some((due, _)) = old {
++                if let std::collections::btree_map::Entry::Occupied(mut bucket) = self.by_deadline.entry(due) {
++                    bucket.get_mut().remove(&index);
++                    if bucket.get().is_empty() {
++                        bucket.remove();
++                    }
++                }
++            }
++            if let Some((due, _)) = new {
++                self.by_deadline.entry(due).or_default().insert(index);
++            }
++        }
++        if let Some((_, category)) = old {
++            self.counts[category] -= 1;
++        }
++        if let Some((_, category)) = new {
++            self.counts[category] += 1;
++        }
++    }
++
+     fn insert(&mut self, index: u32, waiting: Waiting) {
+-        if self.slots.insert(index, waiting).is_none() {
++        let old = self.slots.insert(index, waiting);
++        self.reschedule(index, old.as_ref().map(Waiting::schedule), Some(waiting.schedule()));
++        if old.is_none() {
+             self.queued.set(index, true);
++        } else if !self.held.is_empty() {
++            // A new generation supersedes any no-room hold on the previous write.
++            self.held.remove(&index);
+         }
+     }
+ 
+     fn take_out(&mut self, index: u32) -> bool {
+-        let was = self.slots.remove(&index).is_some();
+-        if was {
+-            self.queued.set(index, false);
++        let Some(old) = self.slots.remove(&index) else { return false };
++        self.reschedule(index, Some(old.schedule()), None);
++        if !self.held.is_empty() {
++            self.held.remove(&index);
+         }
+-        was
++        self.queued.set(index, false);
++        true
+     }
+ 
+     /// A texture view was written into slot `index` in `frame`, due from
+@@ -1281,16 +1324,35 @@ impl TextureQueue {
+     ///   first 3D frames).
+     #[cfg(test)]
+     fn due(&self, frame: u64, max: usize) -> Vec<(u32, u64)> {
+-        Self::in_order(self.all_due(frame), max)
++        Self::in_order(self.snapshot(frame, true).0, max)
+     }
+ 
+-    /// The slots due at `frame`, for [`TextureQueue::in_order`].
+-    fn all_due(&self, frame: u64) -> Due {
++    /// Snapshot all eligible writes and the same generation of queue statistics.
++    /// Sorting the returned writes happens after the caller releases the queue lock.
++    fn snapshot(&self, frame: u64, collect: bool) -> (Due, [u64; 5]) {
+         let mut due = Due::default();
+-        for (&index, w) in self.slots.iter().filter(|(_, w)| w.due <= frame) {
+-            due[usize::from(w.looks == 0 && w.mapped == 0)].push((w.written, index, w.write));
++        let count = self.by_deadline.range(..=frame).map(|(_, slots)| slots.len()).sum::<usize>();
++        let mut census = [self.slots.len() as u64, count as u64, self.counts[1] as u64, self.counts[2] as u64, 0];
++        let mut visit = |index: u32, w: &Waiting| {
++            census[4] = census[4].max(frame.saturating_sub(w.written));
++            if collect {
++                due[usize::from(w.looks == 0 && w.mapped == 0)].push((w.written, index, w.write));
++            }
++        };
++        if count > self.slots.len() / 4 {
++            // With a dense backlog, walking the records once is cheaper than
++            // looking each one up separately. Both paths return the same writes.
++            for (&index, w) in self.slots.iter().filter(|(_, w)| w.due <= frame) {
++                visit(index, w);
++            }
++        } else {
++            for (_, slots) in self.by_deadline.range(..=frame) {
++                for &index in slots {
++                    visit(index, &self.slots[&index]);
++                }
++            }
+         }
+-        due
++        (due, census)
+     }
+ 
+     /// What [`TextureQueue::due`] says of `due` (with nothing held: some
+@@ -1342,14 +1404,19 @@ impl TextureQueue {
+         order
+     }
+ 
+-    /// The entry of `index` if it is still the write the pass was handed.
+-    fn same(&mut self, index: u32, write: u64) -> Option<&mut Waiting> {
+-        self.slots.get_mut(&index).filter(|w| w.write == write)
++    /// Apply a completed pass only to the generation that it observed.
++    fn update(&mut self, index: u32, write: u64, change: impl FnOnce(&mut Waiting)) -> bool {
++        let Some(w) = self.slots.get_mut(&index).filter(|w| w.write == write) else { return false };
++        let old = w.schedule();
++        change(w);
++        let new = w.schedule();
++        self.reschedule(index, Some(old), Some(new));
++        true
+     }
+ 
+     /// Slot `index` is up to date: out of the queue until written again.
+     fn done(&mut self, index: u32, write: u64) {
+-        if self.same(index, write).is_some() {
++        if self.slots.get(&index).is_some_and(|w| w.write == write) {
+             self.take_out(index);
+         }
+     }
+@@ -1357,11 +1424,11 @@ impl TextureQueue {
+     /// Nothing to upload at slot `index` now: looked at again after 1, 2,
+     /// 4, ... frames, at most `most`.
+     fn later(&mut self, index: u32, write: u64, frame: u64, most: u64) {
+-        if let Some(w) = self.same(index, write) {
++        self.update(index, write, |w| {
+             w.due = frame + (1u64 << w.looks.min(16)).min(most.max(1));
+             w.looks = w.looks.saturating_add(1);
+             w.away = crate::host::now_ms();
+-        }
++        });
+     }
+ 
+     /// The card has no room for the host copy slot `index` needs: it is
+@@ -1375,8 +1442,7 @@ impl TextureQueue {
+     /// to date, and the ones whose memory went, which is what lets host
+     /// copies go and makes room.)
+     fn hold(&mut self, index: u32, write: u64, due: u64) {
+-        if let Some(w) = self.same(index, write) {
+-            w.due = w.due.max(due);
++        if self.update(index, write, |w| w.due = w.due.max(due)) {
+             self.held.insert(index, write);
+         }
+     }
+@@ -1387,8 +1453,7 @@ impl TextureQueue {
+         let held = std::mem::take(&mut self.held);
+         let mut back = 0;
+         for (index, write) in held {
+-            if let Some(w) = self.same(index, write) {
+-                w.due = w.due.min(frame);
++            if self.update(index, write, |w| w.due = w.due.min(frame)) {
+                 back += 1;
+             }
+         }
+@@ -1398,18 +1463,18 @@ impl TextureQueue {
+     /// Slot `index` was uploaded with `mapped` bytes of its memory there,
+     /// not all of it: looked at again from frame `due`.
+     fn partly(&mut self, index: u32, write: u64, due: u64, mapped: u64) {
+-        if let Some(w) = self.same(index, write) {
++        self.update(index, write, |w| {
+             (w.due, w.looks, w.mapped) = (due, 0, mapped.max(1));
+-        }
++        });
+     }
+ 
+     /// Look at the texture again from frame `due`, unless its descriptor
+     /// was rewritten during the pass.
+     fn recheck(&mut self, index: u32, write: u64, due: u64, checked: TextureRecheck) {
+-        if let Some(w) = self.same(index, write) {
++        self.update(index, write, |w| {
+             (w.due, w.looks, w.mapped) = (due, 1, 0);
+             w.checked = checked;
+-        }
++        });
+     }
+ 
+     /// What [`TextureQueue::recheck`] noted of slot `index`, if it is
+@@ -1442,6 +1507,7 @@ impl TextureQueue {
+     /// For the frame line: slots in the queue; of them due at `frame`;
+     /// waiting for their memory (looked at, never uploaded); uploaded in
+     /// part; and the frames the oldest due one has waited since its write.
++    #[cfg(test)]
+     fn census(&self, frame: u64) -> [u64; 5] {
+         let mut c = [self.slots.len() as u64, 0, 0, 0, 0];
+         for w in self.slots.values() {
+@@ -2167,12 +2233,11 @@ impl HostHeap {
+ 
+     /// Up to `max` title slots whose texture view is due at `frame`, each
+     /// with its write number, in the order to serve them
+-    /// ([`TextureQueue::due`]), and the queue's counts
+-    /// ([`TextureQueue::census`]).
++    /// ([`TextureQueue::in_order`]), and the queue's counts.
+     pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 5]) {
+         let (due, census) = {
+             let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+-            (if max == 0 { Due::default() } else { textures.all_due(frame) }, textures.census(frame))
++            textures.snapshot(frame, max != 0)
+         };
+         (TextureQueue::in_order(due, max), census)
+     }
+@@ -6524,6 +6589,43 @@ mod tests {
+         assert_eq!(queue.checked(1, new_write), None);
+     }
+ 
++    #[test]
++    fn texture_deadlines_match_full_scan_across_rewrites_and_retries() {
++        fn check(q: &TextureQueue) {
++            assert_eq!(q.by_deadline.values().map(|slots| slots.len()).sum::<usize>(), q.slots.len());
++            for frame in [0, 3, 5, 12, 100, u64::MAX] {
++                let mut expected = Due::default();
++                for (&slot, w) in q.slots.iter().filter(|(_, w)| w.due <= frame) {
++                    expected[usize::from(w.looks == 0 && w.mapped == 0)].push((w.written, slot, w.write));
++                }
++                let (actual, census) = q.snapshot(frame, true);
++                assert_eq!(TextureQueue::in_order(actual, 32), TextureQueue::in_order(expected, 32));
++                assert_eq!(census, q.census(frame));
++                assert_eq!(q.snapshot(frame, false), (Due::default(), census));
++            }
++        }
++
++        let mut q = TextureQueue::default();
++        for slot in 0..512 {
++            q.written(slot, 1, if slot < 5 { 3 } else { 100 }, false);
++        }
++        check(&q);
++        let write = q.slots[&2].write;
++        q.hold(2, write, 90);
++        q.changed(2, 3, 5);
++        q.done(2, write);
++        assert!(q.held.is_empty());
++        q.partly(3, q.slots[&3].write, 12, 64);
++        q.recheck(4, q.slots[&4].write, 5, TextureRecheck::default());
++        q.later(4, q.slots[&4].write, 5, 16);
++        q.hold(200, q.slots[&200].write, 110);
++        q.remove(1);
++        check(&q);
++        assert_eq!(q.room(3), 1);
++        q.done(3, q.slots[&3].write);
++        check(&q);
++    }
++
+     /// Slots held back for lack of room on the card are not handed out
+     /// until their frame, keep their place, are not counted as waiting
+     /// for their memory, and all come back at once when the card has room;
+@@ -7152,4 +7254,4 @@ pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
+ /// for every table).
+ pub(crate) fn list_views() -> bool {
+     crate::toggled!("VICTORY_LIST_VIEWS")
+-}
+\ No newline at end of file
++}
+diff --git a/crates/victory-gpu/src/pool.rs b/crates/victory-gpu/src/pool.rs
+index c160d50..271e8fa 100644
+--- a/crates/victory-gpu/src/pool.rs
++++ b/crates/victory-gpu/src/pool.rs
+@@ -182,15 +182,22 @@ impl Ranges {
+     /// (best-fit, tie-breaking by lowest offset). Reduces internal block
+     /// fragmentation so low-occupancy tail blocks drain to empty and return
+     /// physical VRAM to WDDM.
+-    fn take_best_fit(&mut self, len: u64, align: u64) -> Option<u64> {
+-        let mut best: Option<(u64, u64, u64)> = None;
++    fn best_fit(&self, len: u64, align: u64) -> Option<(u64, u64)> {
++        let mut best = None;
+         for (&start, &size) in &self.0 {
+             let at = start.next_multiple_of(align);
+-            if at + len <= start + size && best.is_none_or(|(_, best_size, _)| size < best_size) {
+-                best = Some((start, size, at));
++            if at + len <= start + size && best.is_none_or(|(_, best_size)| size < best_size) {
++                best = Some((start, size));
++                if size == len {
++                    break;
++                }
+             }
+         }
+-        let (start, size, at) = best?;
++        best
++    }
++
++    fn take_from(&mut self, (start, size): (u64, u64), len: u64, align: u64) -> u64 {
++        let at = start.next_multiple_of(align);
+         self.0.remove(&start);
+         if at > start {
+             self.0.insert(start, at - start);
+@@ -198,7 +205,7 @@ impl Ranges {
+         if at + len < start + size {
+             self.0.insert(at + len, start + size - at - len);
+         }
+-        Some(at)
++        at
+     }
+ 
+     fn give(&mut self, mut start: u64, mut len: u64) {
+@@ -214,6 +221,7 @@ impl Ranges {
+         self.0.insert(start, len);
+     }
+ 
++    #[cfg(test)]
+     fn whole(&self, size: u64) -> bool {
+         self.0.get(&0) == Some(&size)
+     }
+@@ -245,6 +253,9 @@ struct Block<B> {
+ struct Pool<B> {
+     /// `None`: a block let go, its place to be used again.
+     blocks: Vec<Option<Block<B>>>,
++    /// Allocated blocks and the subset with all their bytes ready for reuse.
++    live_blocks: usize,
++    empty_blocks: usize,
+     /// Pieces given back, and when each may be used again.
+     resting: VecDeque<(u64, Piece)>,
+     /// Bytes reserved by pieces, including those still resting after release.
+@@ -264,7 +275,33 @@ impl<B: Clone> Pool<B> {
+     }
+ 
+     const fn with_rest(most: usize, rest: u64) -> Pool<B> {
+-        Pool { blocks: Vec::new(), resting: VecDeque::new(), unavailable: 0, spare: 0, most, retry_growth_at: 0, rest }
++        Pool { blocks: Vec::new(), live_blocks: 0, empty_blocks: 0, resting: VecDeque::new(), unavailable: 0, spare: 0, most, retry_growth_at: 0, rest }
++    }
++
++    /// Prefer the fullest ripe block with an aligned fit. Only if none fits,
++    /// use the oldest unripe block. Iteration order breaks ties by block slot.
++    fn find_fit(&self, len: u64, align: u64, ripe: Ripe) -> Option<(usize, (u64, u64))> {
++        let mut best = None;
++        let mut best_rank = None;
++        for (i, entry) in self.blocks.iter().enumerate() {
++            let Some(block) = entry else { continue };
++            if block.free_bytes < len {
++                continue;
++            }
++            let unripe = !ripe.is(block);
++            let rank = (unripe, if unripe { block.made } else { block.free_bytes });
++            if best_rank.is_some_and(|previous| rank >= previous) {
++                continue;
++            }
++            if let Some(span) = block.free.best_fit(len, align) {
++                best = Some((i, span));
++                best_rank = Some(rank);
++                if !unripe && block.free_bytes == len {
++                    break;
++                }
++            }
++        }
++        best
+     }
+ 
+     /// A piece of `len` bytes and the memory it lies in, and whether that
+@@ -289,53 +326,19 @@ impl<B: Clone> Pool<B> {
+             return None;
+         }
+         self.rested(now);
+-        // Best-fit block packing (from commit 6430d57): prefer higher-occupancy
+-        // non-empty ripe blocks (smallest `free_bytes < BLOCK`) first so
+-        // low-occupancy tail blocks drain to empty and return 64 MiB heaps to
+-        // WDDM; fall back to an empty ripe block only if no non-empty block fits.
+-        let mut candidates: Vec<(bool, u64, usize)> = self
+-            .blocks
+-            .iter()
+-            .enumerate()
+-            .filter_map(|(i, b)| {
+-                let b = b.as_ref()?;
+-                (ripe.is(b) && b.free_bytes >= len).then_some((b.free.whole(BLOCK), b.free_bytes, i))
+-            })
+-            .collect();
+-        candidates.sort_unstable();
+-        let mut found = None;
+-        for (_, _, i) in candidates {
+-            if let Some(block) = self.blocks[i].as_mut()
+-                && let Some(start) = block.free.take_best_fit(len, align)
+-            {
+-                block.free_bytes -= len;
+-                found = Some((i, start));
+-                break;
+-            }
+-        }
+-        if found.is_none() && ripe.ahead > 0 {
+-            // The one that has been there the longest.
+-            let mut unripe: Vec<(u64, usize)> =
+-                self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
+-            unripe.sort_unstable();
+-            found = unripe.into_iter().find_map(|(_, i)| {
+-                let block = self.blocks[i].as_mut()?;
+-                let start = block.free.take_best_fit(len, align)?;
+-                block.free_bytes -= len;
+-                Some((i, start))
+-            });
+-        }
+-        let (i, start) = match found {
+-            Some(found) => found,
++        let (i, span) = match self.find_fit(len, align, ripe) {
++            Some(placement) => placement,
+             None => {
+                 let memory = self.grow(now, &mut make)?;
+-                let i = self.add(memory, ripe.started);
+-                let block = self.blocks[i].as_mut()?;
+-                let start = block.free.take_best_fit(len, align)?;
+-                block.free_bytes -= len;
+-                (i, start)
++                (self.add(memory, ripe.started), (0, BLOCK))
+             }
+         };
++        let block = self.blocks[i].as_mut()?;
++        let start = block.free.take_from(span, len, align);
++        if block.free_bytes == BLOCK {
++            self.empty_blocks -= 1;
++        }
++        block.free_bytes -= len;
+         self.unavailable += len;
+         if ripe.ahead > 0 {
+             if !ripe.is(self.blocks[i].as_ref()?) {
+@@ -344,8 +347,7 @@ impl<B: Clone> Pool<B> {
+                     tracing::info!("textures cut from blocks made while lists ran that still run: {n}");
+                 }
+             }
+-            let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count();
+-            if empty < ripe.ahead
++            if self.empty_blocks < ripe.ahead
+                 && let Some(memory) = self.grow(now, &mut make)
+             {
+                 self.add(memory, ripe.started);
+@@ -387,6 +389,8 @@ impl<B: Clone> Pool<B> {
+             made,
+             since: crate::host::now_ms(),
+         });
++        self.live_blocks += 1;
++        self.empty_blocks += 1;
+         i
+     }
+ 
+@@ -412,19 +416,27 @@ impl<B: Clone> Pool<B> {
+                 block.free.give(piece.start, piece.len);
+                 block.free_bytes += piece.len;
+                 self.unavailable -= piece.len;
+-                any |= block.free.whole(BLOCK);
++                if block.free_bytes == BLOCK {
++                    self.empty_blocks += 1;
++                    any = true;
++                }
+             }
+         }
+         // (Without a piece given back too, once there is less room.)
+         let most = limit.min(self.most);
+         if sweep || any || most < self.spare {
+             self.spare = most;
++            if self.empty_blocks <= most {
++                return;
++            }
+             let mut spare = 0;
+             for block in &mut self.blocks {
+-                if block.as_ref().is_some_and(|b| b.free.whole(BLOCK)) {
++                if block.as_ref().is_some_and(|b| b.free_bytes == BLOCK) {
+                     spare += 1;
+                     if spare > most {
+                         *block = None;
++                        self.empty_blocks -= 1;
++                        self.live_blocks -= 1;
+                     }
+                 }
+             }
+@@ -432,7 +444,7 @@ impl<B: Clone> Pool<B> {
+     }
+ 
+     fn blocks(&self) -> usize {
+-        self.blocks.iter().flatten().count()
++        self.live_blocks
+     }
+ 
+     fn reusable_bytes(&mut self, now: u64) -> u64 {
+@@ -931,6 +943,8 @@ mod tests {
+             let reusable = pool.reusable_bytes(now);
+             let free: u64 = pool.blocks.iter().flatten().flat_map(|b| b.free.0.values()).sum();
+             assert_eq!(reusable, free, "tick {tick}");
++            assert_eq!(pool.live_blocks, pool.blocks.iter().flatten().count());
++            assert_eq!(pool.empty_blocks, pool.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count());
+         }
+         for piece in held {
+             pool.give(piece, 40000);
+@@ -938,6 +952,36 @@ mod tests {
+         pool.reclaim(40000 + REST, 0, true);
+         assert_eq!(pool.reusable_bytes(40000 + REST), 0);
+         assert_eq!(pool.unavailable, 0);
++        assert_eq!((pool.live_blocks, pool.empty_blocks), (0, 0));
++    }
++
++    #[test]
++    fn fragmented_blocks_keep_placement_order_and_alignment() {
++        let mut pool = Pool::new(SPARE);
++        let unit = BLOCK / 16;
++        let pieces: Vec<_> = (0..64).map(|_| pool.take(unit, unit, 0, || Some(())).unwrap().0).collect();
++        // Block 0 has two separated free units. Blocks 1 and 3 each have three
++        // adjacent units. Block 2 has four and a lower offset than block 1.
++        for i in [1, 3, 17, 18, 19, 32, 33, 34, 35, 48, 49, 50] {
++            pool.give(pieces[i], 0);
++        }
++        pool.rested(REST);
++        let (block, span) = pool.find_fit(2 * unit, 2 * unit, Ripe::ALL).unwrap();
++        assert_eq!((block, span), (1, (unit, 3 * unit)));
++
++        // Although block 1 has a tighter fit, ripe block 2 precedes it.
++        for (i, made) in [0, 9, 4, 7].into_iter().enumerate() {
++            pool.blocks[i].as_mut().unwrap().made = made;
++        }
++        let mut ripe = Ripe { started: 9, finished: 4, ahead: 1 };
++        assert_eq!(pool.find_fit(2 * unit, 2 * unit, ripe).unwrap().0, 2);
++        // Only the fragmented block is ripe. Fall back to the oldest fitting
++        // unripe block, with the lower index winning ties of age.
++        ripe.finished = 0;
++        pool.blocks[2].as_mut().unwrap().made = 7;
++        assert_eq!(pool.find_fit(2 * unit, 2 * unit, ripe).unwrap().0, 2);
++        let (piece, _, _) = pool.take(2 * unit, 2 * unit, REST, || None).unwrap();
++        assert_eq!((piece.block, piece.start), (1, 2 * unit));
+     }
+ 
+     #[test]
+-- 
+2.55.0.windows.2
+
